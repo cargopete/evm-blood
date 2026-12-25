@@ -1,0 +1,26 @@
+namespace evm.store
+
+test "crit-bit store agrees with a linear scan" {
+    let s = Store.new()
+    let keys: Vec<evm.u256.U256> = []
+    let x: u64 = 1
+    for _ in 0..600u64 {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        let k = evm.u256.U256.from_u64(x >> 54).shl(evm.u256.U256.from_u64((x >> 20) % 250))
+        let i = s.slot(k)
+        assert s.slots[i].key == k
+        let seen = false
+        for old in keys { if old == k { seen = true } }
+        if !seen { keys.push(k) }
+        assert s.slots.len() == keys.len()
+    }
+    for i in 0..keys.len() { assert s.slot(keys[i]) == i }
+}
+
+test "preload sets value and original" {
+    let s = Store.new()
+    let k = evm.u256.U256.from_u64(7)
+    s.preload(k, evm.u256.U256.one())
+    assert s.value_of(k) == evm.u256.U256.one()
+    assert s.slots[0].original == evm.u256.U256.one()
+}

@@ -1,0 +1,24 @@
+namespace evm.disasm
+
+test "immediates are not decoded as instructions" {
+    assert disassemble([0x60, 0x5b, 0x5b, 0x00]) == "0000: PUSH1 0x5b\n0002: JUMPDEST\n0003: STOP\n"
+}
+
+test "truncated PUSH and unknown bytes" {
+    assert disassemble([0x0c, 0x61, 0xff]) == "0000: UNKNOWN(0x0c)\n0001: PUSH2 0xff\n"
+    assert disassemble([]) == ""
+}
+
+test "numbered families" {
+    assert name(0x5f) == "PUSH0"
+    assert name(0x7f) == "PUSH32"
+    assert name(0x8f) == "DUP16"
+    assert name(0x9f) == "SWAP16"
+    assert name(0xa4) == "LOG4"
+}
+
+test "program counters past 64 KiB are not truncated" {
+    let code: Vec<u8> = []
+    for _ in 0..65537u64 { code.push(0x5b) }
+    assert disassemble(code.view_of()).ends_with("\n010000: JUMPDEST\n")
+}
