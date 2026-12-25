@@ -1,0 +1,33 @@
+namespace evm.keccak
+
+priv fn hashes(input: str, want: str) -> bool {
+    let data = std.bytes.of_str(input)
+    evm.hex.encode(keccak256(data.view_of())) == want
+}
+
+test "official vectors" {
+    assert hashes("", "0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470")
+    assert hashes("abc", "0x4e03657aea45a94fc7d47ba826c8d667c0d1e6e33a64a036ec44f58fa12d6c45")
+    assert hashes("transfer(address,uint256)", "0xa9059cbb2ab09eb219583f4a59a5d0623ade346d962bcd4e46b11da047c9049b")
+}
+
+test "rate boundaries, expected values from cast" {
+    let b135: Vec<u8> = []
+    for _ in 0..135u64 { b135.push(0x61) }
+    assert evm.hex.encode(keccak256(b135.view_of())) == "0x34367dc248bbd832f4e3e69dfaac2f92638bd0bbd18f2912ba4ef454919cf446"
+    let b136: Vec<u8> = []
+    for _ in 0..136u64 { b136.push(0x61) }
+    assert evm.hex.encode(keccak256(b136.view_of())) == "0xa6c4d403279fe3e0af03729caada8374b5ca54d8065329a3ebcaeb4b60aa386e"
+    let b137: Vec<u8> = []
+    for _ in 0..137u64 { b137.push(0x61) }
+    assert evm.hex.encode(keccak256(b137.view_of())) == "0xd869f639c7046b4929fc92a4d988a8b22c55fbadb802c0c66ebcd484f1915f39"
+    let b271: Vec<u8> = []
+    for _ in 0..271u64 { b271.push(0x61) }
+    assert evm.hex.encode(keccak256(b271.view_of())) == "0x132f47effd6c8b1b299efa53fe68aece77ec8ae4eb2e294f668eec94f76001e1"
+    let b272: Vec<u8> = []
+    for _ in 0..272u64 { b272.push(0x61) }
+    assert evm.hex.encode(keccak256(b272.view_of())) == "0xcf7fcd4f705ee749930d19ca84561a9bf62516bd90a471545fa2f49fdc7e63c8"
+    let b1000: Vec<u8> = []
+    for _ in 0..1000u64 { b1000.push(0x61) }
+    assert evm.hex.encode(keccak256(b1000.view_of())) == "0xb6a4ac1f51884d71f30fa397a5e155de3099e11fc0edef5d08b646e621e19de9"
+}

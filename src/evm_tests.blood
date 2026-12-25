@@ -1,0 +1,275 @@
+// Program hex comes from scripts/asm.py; scripts/diff_anvil.py checks the same programs against revm.
+namespace evm.vm
+
+priv const FIB: str = "0x5f355f60015b821561001957809101916001900391610005565b505f5260205ff3"
+priv const KECCAK_LOOP: str = "0x5f355f5b811561001a575f5260205f20906001900390610003565b5f5260205ff3"
+priv const ARITH_LOOP: str = "0x5f3560035b811561003d5780027ffffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2f9006600701906001900390610004565b5f5260205ff3"
+priv const COUNTER: str = "0x5f54600101805f555f5260205ff3"
+priv const DISPATCH: str = "0x5f3560e01c8063a9059cbb1461001e57806370a0823114610059575f5ffd5b602435600435818155815f52337fddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef60205fa360015f5260205ff35b600435545f5260205ff3"
+
+priv fn exec_hex(code: str, data: str, gas: u64) -> Machine fails { evm.hex.BadHex } {
+    let env = Env.blank()
+    env.caller = evm.u256.U256.from_u64(0xbeef)
+    let m = Machine.new(evm.hex.decode(code)?, evm.hex.decode(data)?, env, gas)
+    run(mut m)
+    m
+}
+
+priv fn num(v: u64) -> evm.u256.U256 { evm.u256.U256.from_u64(v) }
+
+priv fn returned(m: Machine) -> evm.u256.U256 { evm.u256.U256.from_be(m.output.view_of()) }
+
+priv fn status_of(code: str) -> Status fails { evm.hex.BadHex } {
+    let m = exec_hex(code, "", 100000)?
+    m.status
+}
+
+priv fn arg(v: u64) -> str {
+    evm.hex.encode(evm.u256.U256.from_u64(v).to_be())
+}
+
+test "empty code stops and uses no gas" {
+    let m = exec_hex("", "", 100)?
+    assert m.status == .Stop
+    assert m.gas_used() == 0
+}
+
+test "jump into PUSH data is rejected" {
+    // PUSH1 4, JUMP, PUSH1 0x5b, STOP: offset 4 is a 0x5b byte inside an immediate.
+    assert status_of("0x600456605b00")? == .BadJump
+    // The same shape with a real JUMPDEST at offset 3.
+    assert status_of("0x6003565b00")? == .Stop
+}
+
+test "PUSH32 immediate hides every JUMPDEST byte" {
+    let code = "0x6004567f"
+    for _ in 0..32u64 { code.push("5b") }
+    assert status_of(code)? == .BadJump
+}
+
+test "jump past the end and to a non JUMPDEST fail" {
+    assert status_of("0x60ff56")? == .BadJump
+    assert status_of("0x600056")? == .BadJump
+    // A target that does not fit 64 bits.
+    assert status_of("0x6801000000000000000056")? == .BadJump
+}
+
+test "untaken JUMPI ignores a bad target" {
+    assert status_of("0x600060ff5700")? == .Stop
+}
+
+test "stack limits" {
+    assert status_of("0x01")? == .StackUnderflow
+    assert status_of("0x80")? == .StackUnderflow
+    assert status_of("0x600190")? == .StackUnderflow
+    let code = "0x"
+    for _ in 0..1025u64 { code.push("5f") }
+    assert status_of(code)? == .StackOverflow
+}
+
+test "exceptional halts consume all gas" {
+    let m = exec_hex("0xfe", "", 500)?
+    assert m.status == .InvalidOpcode
+    assert m.gas_used() == 500
+    // CALL is outside this interpreter.
+    assert status_of("0xf1")? == .InvalidOpcode
+    assert exec_hex("0x6001600101", "", 8)?.status == .OutOfGas
+}
+
+test "memory gas expands quadratically" {
+    // PUSH0 PUSH0 MSTORE at word 0: 2 + 2 + 3 + 3.
+    assert exec_hex("0x5f5f52", "", 100000)?.gas_used() == 10
+    // MSTORE at offset 0x7fe0 reaches 1024 words: 3*1024 + 1024*1024/512 = 5120.
+    let big = exec_hex("0x5f617fe052", "", 100000)?
+    assert big.gas_used() == 2 + 3 + 3 + 5120
+    assert big.memory.len() == 32768
+}
+
+test "huge offsets are out of gas, never a trap" {
+    assert status_of("0x5f7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff52")? == .OutOfGas
+    // Zero length at a huge offset expands nothing.
+    let m = exec_hex("0x5f7ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff3", "", 100)?
+    assert m.status == .Return
+    assert m.memory.len() == 0
+}
+
+test "memory ceiling holds under unlimited gas" {
+    assert exec_hex("0x5f6402000000005200", "", std.u64.MAX)?.status == .OutOfGas
+}
+
+test "PUSH truncated by the end of code is zero filled on the right" {
+    let m = exec_hex("0x61ff", "", 100)?
+    assert m.stack[0] == num(0xff00)
+}
+
+test "REVERT keeps gas and data, drops storage and logs" {
+    // SSTORE(0,1), LOG0, MSTORE(0,0x2a), REVERT(0,32)
+    let code = "0x60015f555f5fa0602a5f5260205ffd"
+    let m = exec_hex(code, "", 100000)?
+    assert m.status == .Revert
+    assert returned(m) == num(0x2a)
+    assert m.gas_used() < 100000
+    assert m.logs.len() == 0
+    assert m.final_storage().len() == 0
+    assert m.gas_refund() == 0
+}
+
+test "RETURN keeps storage and logs" {
+    let m = exec_hex("0x60015f555f5fa0602a5f5260205ff3", "", 100000)?
+    assert m.status == .Return
+    assert m.logs.len() == 1
+    assert m.final_storage().len() == 1
+}
+
+test "exceptional halt drops logs" {
+    assert exec_hex("0x5f5fa0fe", "", 100000)?.logs.len() == 0
+}
+
+test "LOG records topics in order and data" {
+    // MSTORE8(0,0xab), LOG2(0,1, topic0=1, topic1=2)
+    let m = exec_hex("0x60ab5f536002600160015fa2", "", 100000)?
+    assert m.logs.len() == 1
+    assert m.logs[0].topics.len() == 2
+    assert m.logs[0].topics[0] == num(1)
+    assert m.logs[0].topics[1] == num(2)
+    assert m.logs[0].data.len() == 1
+    assert m.logs[0].data[0] == 0xab
+}
+
+test "transient storage is separate from storage" {
+    // TSTORE(1,7), then return TLOAD(1) and SLOAD(1) as two words.
+    let m = exec_hex("0x600760015d60015c5f5260015460205260405ff3", "", 100000)?
+    assert m.status == .Return
+    assert evm.u256.U256.from_be(m.output.view_of()[0..32]) == num(7)
+    assert evm.u256.U256.from_be(m.output.view_of()[32..64]) == num(0)
+    assert m.final_storage().len() == 0
+}
+
+test "MCOPY handles overlap in both directions" {
+    // MSTORE(0, 0x0102), then MCOPY(1, 0, 32) and return 64 bytes.
+    let up = exec_hex("0x6101025f5260205f60015e60405ff3", "", 100000)?
+    assert up.output[31] == 1
+    assert up.output[32] == 2
+    let down = exec_hex("0x6101025f526020600160005e60205ff3", "", 100000)?
+    assert down.output[29] == 1
+    assert down.output[30] == 2
+}
+
+test "CALLDATA and CODECOPY zero fill past the end" {
+    let load = exec_hex("0x5f355f5260205ff3", "0xff", 100000)?
+    assert load.output[0] == 0xff
+    assert load.output[1] == 0
+    // CODECOPY(0, 0, 32) of a 7 byte program.
+    let copy = exec_hex("0x60205f5f3960205ff3", "", 100000)?
+    assert copy.output[0] == 0x60
+    assert copy.output[9] == 0
+}
+
+test "RETURNDATACOPY beyond the empty buffer halts" {
+    assert status_of("0x60015f5f3e")? == .ReturnDataOutOfBounds
+    assert status_of("0x5f5f5f3e")? == .Stop
+}
+
+test "environment opcodes read the supplied values" {
+    let env = Env.blank()
+    env.address = num(1)
+    env.caller = num(2)
+    env.callvalue = num(3)
+    env.chain_id = num(4)
+    env.timestamp = num(5)
+    env.number = num(6)
+    env.gas_price = num(7)
+    // ADDRESS CALLER CALLVALUE CHAINID TIMESTAMP NUMBER GASPRICE GAS
+    let m = Machine.new(evm.hex.decode("0x303334464243 3a5a".replace(" ", ""))?, [], env, 1000)
+    run(mut m)
+    for i in 0..7u64 { assert m.stack[i] == num(i + 1) }
+    assert m.stack[7] == num(1000 - 16)
+}
+
+test "SSTORE metering and refunds" {
+    // Fresh non-zero write: 22100. Writing zero back refunds 19900, capped at a fifth.
+    assert exec_hex("0x60015f55", "", 100000)?.gas_used() == 3 + 2 + 22100
+    let undo = exec_hex("0x60015f555f5f55", "", 100000)?
+    assert undo.gas_used() == 3 + 2 + 22100 + 2 + 2 + 100
+    assert undo.refund == 19900
+    assert undo.gas_refund() == undo.gas_used() / 5
+    assert undo.final_storage().len() == 0
+}
+
+test "SSTORE refuses to run on the call stipend" {
+    assert exec_hex("0x60015f55", "", 2305)?.status == .OutOfGas
+}
+
+test "preloaded storage counter" {
+    let m = Machine.new(evm.hex.decode(COUNTER)?, [], Env.blank(), 100000)
+    m.storage.preload(num(0), num(41))
+    run(mut m)
+    assert returned(m) == num(42)
+    assert m.final_storage()[0].value == num(42)
+}
+
+test "program: fibonacci loop" {
+    assert returned(exec_hex(FIB, arg(0), 100000)?) == num(0)
+    assert returned(exec_hex(FIB, arg(10), 100000)?) == num(55)
+    assert returned(exec_hex(FIB, arg(90), 100000)?) == num(2880067194370816120)
+}
+
+test "program: keccak hash loop" {
+    let m = exec_hex(KECCAK_LOOP, arg(3), 100000)?
+    let h: [u8; 32] = [0; 32]
+    for _ in 0..3u64 { h = evm.keccak.keccak256(h) }
+    assert returned(m) == evm.u256.U256.from_be(h)
+}
+
+test "program: modular arithmetic loop" {
+    // Expected value computed with Python integers.
+    let want = evm.u256.U256.from_be(evm.hex.decode("0xeb77e281ae65857c5a83563f8e690760830c9397788a40034c0af845ee2f5447")?.view_of())
+    assert returned(exec_hex(ARITH_LOOP, arg(100), 100000)?) == want
+}
+
+test "program: ABI dispatch" {
+    let to = "000000000000000000000000000000000000000000000000000000000000cafe"
+    let amount = "0000000000000000000000000000000000000000000000000000000000000064"
+    let sent = exec_hex(DISPATCH, "0xa9059cbb$to$amount", 100000)?
+    assert sent.status == .Return
+    assert returned(sent) == num(1)
+    assert sent.logs[0].topics.len() == 3
+    assert sent.logs[0].topics[1] == num(0xbeef)
+    assert sent.logs[0].topics[2] == num(0xcafe)
+    assert returned_log_word(sent) == num(100)
+    let read = exec_hex(DISPATCH, "0x70a08231$to", 100000)?
+    assert returned(read) == num(0)
+    assert exec_hex(DISPATCH, "0xdeadbeef", 100000)?.status == .Revert
+}
+
+priv fn returned_log_word(m: Machine) -> evm.u256.U256 {
+    evm.u256.U256.from_be(m.logs[0].data.view_of())
+}
+
+priv fn next_random(x: u64) -> u64 {
+    let a = x ^ (x << 13)
+    let b = a ^ (a >> 7)
+    b ^ (b << 17)
+}
+
+test "random bytecode never traps" {
+    let x: u64 = 0x9e3779b97f4a7c15
+    for _ in 0..4000u64 {
+        let code: Vec<u8> = []
+        x = next_random(x)
+        for _ in 0..(x % 96) {
+            x = next_random(x)
+            // Half small PUSHes so that opcodes find operands on the stack.
+            if (x >> 40) % 2 == 0 {
+                code.push(0x60)
+                code.push((x & 0xff).to_u8())
+            } else {
+                code.push(((x >> 8) & 0xff).to_u8())
+            }
+        }
+        let m = Machine.new(code, [1, 2, 3], Env.blank(), 20000)
+        run(mut m)
+        assert m.status != .Running
+        assert m.gas_used() <= 20000
+    }
+}

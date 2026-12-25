@@ -1,0 +1,560 @@
+/// Single-frame EVM interpreter. Cancun gas schedule, no calls, no contract creation.
+namespace evm.vm
+
+const STACK_LIMIT: u64 = 1024
+
+/// Ceiling on memory, so a huge gas limit cannot exhaust the host. Exceeding it is out of gas.
+const MEMORY_LIMIT: u64 = 33_554_432
+
+@derive(Copy, Eq)
+pub enum Status {
+    Running
+    Stop
+    Return
+    Revert
+    OutOfGas
+    StackUnderflow
+    StackOverflow
+    BadJump
+    InvalidOpcode
+    ReturnDataOutOfBounds
+}
+
+@derive(Copy)
+pub struct Halt {
+    status: Status
+}
+
+/// What the bytecode may observe about its surroundings. It is data, supplied by the caller.
+@derive(Copy)
+pub struct Env {
+    address: evm.u256.U256
+    caller: evm.u256.U256
+    callvalue: evm.u256.U256
+    chain_id: evm.u256.U256
+    timestamp: evm.u256.U256
+    number: evm.u256.U256
+    gas_price: evm.u256.U256
+}
+
+pub fn Env.blank() -> Env {
+    let z = evm.u256.U256.zero()
+    Env { address: z, caller: z, callvalue: z, chain_id: evm.u256.U256.one(), timestamp: z, number: z, gas_price: z }
+}
+
+pub struct Log {
+    topics: Vec<evm.u256.U256>
+    data: Vec<u8>
+}
+
+pub struct Machine {
+    code: Vec<u8>
+    calldata: Vec<u8>
+    env: Env
+    jumpdests: Vec<u64>
+    stack: Vec<evm.u256.U256>
+    memory: Vec<u8>
+    storage: evm.store.Store
+    transient: evm.store.Store
+    logs: Vec<Log>
+    output: Vec<u8>
+    pc: u64
+    gas_left: u64
+    gas_limit: u64
+    refund: i64
+    status: Status
+}
+
+/// Bitset of valid jump targets: 0x5b bytes that are not inside a PUSH immediate.
+pub fn jumpdests(code: [u8]) -> Vec<u64> {
+    let bits: Vec<u64> = []
+    for _ in 0..(code.len() / 64 + 1) { bits.push(0) }
+    let pc: u64 = 0
+    while pc < code.len() {
+        let op = code[pc]
+        if op == 0x5b { bits[pc / 64] |= 1u64 << (pc % 64) }
+        pc += if op >= 0x60 && op <= 0x7f { op.to_u64() - 0x5e } else { 1 }
+    }
+    bits
+}
+
+pub fn Machine.new(move code: Vec<u8>, move calldata: Vec<u8>, env: Env, gas: u64) -> Machine {
+    let dests = jumpdests(code.view_of())
+    Machine {
+        code: code,
+        calldata: calldata,
+        env: env,
+        jumpdests: dests,
+        stack: Vec.with_capacity(1024),
+        memory: [],
+        storage: evm.store.Store.new(),
+        transient: evm.store.Store.new(),
+        logs: [],
+        output: [],
+        pc: 0,
+        gas_left: gas,
+        gas_limit: gas,
+        refund: 0,
+        status: .Running,
+    }
+}
+
+pub fn Machine.succeeded(m: Machine) -> bool { m.status == .Stop || m.status == .Return }
+
+pub fn Machine.gas_used(m: Machine) -> u64 { m.gas_limit - m.gas_left }
+
+/// The refund a transaction would receive: nothing on failure, at most a fifth of gas used.
+pub fn Machine.gas_refund(m: Machine) -> u64 {
+    if !m.succeeded() || m.refund <= 0 { return 0 }
+    let cap = m.gas_used() / 5
+    let r = m.refund.to_u64()
+    if r < cap { r } else { cap }
+}
+
+/// Non-zero storage after execution. A revert or exceptional halt yields the starting state.
+pub fn Machine.final_storage(m: Machine) -> Vec<evm.store.Slot> {
+    let out: Vec<evm.store.Slot> = []
+    let keep = m.succeeded()
+    for s in m.storage.slots {
+        let v = if keep { s.value } else { s.original }
+        if !v.is_zero() {
+            let slot = s
+            slot.value = v
+            out.push(slot)
+        }
+    }
+    out
+}
+
+priv fn charge(mut m: Machine, cost: u64) fails { Halt } {
+    if m.gas_left < cost { fail Halt { status: .OutOfGas } }
+    m.gas_left -= cost
+}
+
+priv fn pop(mut m: Machine) -> evm.u256.U256 fails { Halt } {
+    if m.stack.len() == 0 { fail Halt { status: .StackUnderflow } }
+    try { m.stack.pop()? } catch { std.NotFound {} => fail Halt { status: .StackUnderflow } }
+}
+
+priv fn push(mut m: Machine, v: evm.u256.U256) fails { Halt } {
+    if m.stack.len() >= STACK_LIMIT { fail Halt { status: .StackOverflow } }
+    m.stack.push(v)
+}
+
+priv fn push_u64(mut m: Machine, v: u64) fails { Halt } {
+    push(mut m, evm.u256.U256.from_u64(v))?
+}
+
+priv fn memory_cost(words: u64) -> u64 { 3 * words + words * words / 512 }
+
+/// A validated window into memory.
+@derive(Copy)
+priv struct Region {
+    at: u64
+    len: u64
+}
+
+/// Charges for and performs memory expansion. An empty region never expands, whatever its offset.
+priv fn touch(mut m: Machine, offset: evm.u256.U256, size: evm.u256.U256) -> Region fails { Halt } {
+    if size.is_zero() { return Region { at: 0, len: 0 } }
+    let at = offset.sat_u64()
+    let len = size.sat_u64()
+    if at > MEMORY_LIMIT || len > MEMORY_LIMIT || at + len > MEMORY_LIMIT {
+        fail Halt { status: .OutOfGas }
+    }
+    let words = (at + len + 31) / 32
+    let have = m.memory.len() / 32
+    if words > have {
+        charge(mut m, memory_cost(words) - memory_cost(have))?
+        for _ in m.memory.len()..(words * 32) { m.memory.push(0) }
+    }
+    Region { at: at, len: len }
+}
+
+priv fn words_of(len: u64) -> u64 { (len + 31) / 32 }
+
+/// The shared body of CALLDATACOPY and CODECOPY: bytes past the end of the source read as zero.
+priv fn copy_in(mut m: Machine, from_code: bool) fails { Halt } {
+    let dst = pop(mut m)?
+    let src = pop(mut m)?
+    let size = pop(mut m)?
+    let r = touch(mut m, dst, size)?
+    charge(mut m, 3 + 3 * words_of(r.len))?
+    let from = src.sat_u64()
+    let end = if from_code { m.code.len() } else { m.calldata.len() }
+    for i in 0..r.len {
+        let b: u8 = if from < end && i < end - from {
+            if from_code { m.code[from + i] } else { m.calldata[from + i] }
+        } else {
+            0
+        }
+        m.memory[r.at + i] = b
+    }
+}
+
+priv fn load_word(data: [u8], at: u64) -> evm.u256.U256 {
+    let buf: [u8; 32] = [0; 32]
+    for i in 0..32u64 {
+        if at < data.len() && i < data.len() - at { buf[i] = data[at + i] }
+    }
+    evm.u256.U256.from_be(buf)
+}
+
+priv fn jump(mut m: Machine, target: evm.u256.U256) fails { Halt } {
+    let t = target.sat_u64()
+    if t >= m.code.len() || ((m.jumpdests[t / 64] >> (t % 64)) & 1) == 0 {
+        fail Halt { status: .BadJump }
+    }
+    m.pc = t
+}
+
+priv fn sload(mut m: Machine) fails { Halt } {
+    let key = pop(mut m)?
+    let i = m.storage.slot(key)
+    let cost: u64 = if m.storage.slots[i].warm { 100 } else { 2100 }
+    charge(mut m, cost)?
+    m.storage.slots[i].warm = true
+    push(mut m, m.storage.slots[i].value)?
+}
+
+/// EIP-2200 metering with EIP-2929 cold access and EIP-3529 refunds.
+priv fn sstore(mut m: Machine) fails { Halt } {
+    let key = pop(mut m)?
+    let new = pop(mut m)?
+    if m.gas_left <= 2300 { fail Halt { status: .OutOfGas } }
+    let i = m.storage.slot(key)
+    let slot = m.storage.slots[i]
+    let cur = slot.value
+    let orig = slot.original
+    let base: u64 = if cur == new || orig != cur {
+        100
+    } else if orig.is_zero() {
+        20000
+    } else {
+        2900
+    }
+    let cold: u64 = if slot.warm { 0 } else { 2100 }
+    charge(mut m, base + cold)?
+    if cur != new {
+        if orig == cur {
+            if !orig.is_zero() && new.is_zero() { m.refund += 4800 }
+        } else {
+            if !orig.is_zero() {
+                if cur.is_zero() {
+                    m.refund -= 4800
+                } else if new.is_zero() {
+                    m.refund += 4800
+                }
+            }
+            if orig == new {
+                if orig.is_zero() { m.refund += 19900 } else { m.refund += 2800 }
+            }
+        }
+    }
+    m.storage.slots[i].value = new
+    m.storage.slots[i].warm = true
+}
+
+priv fn log(mut m: Machine, count: u64) fails { Halt } {
+    let offset = pop(mut m)?
+    let size = pop(mut m)?
+    let topics: Vec<evm.u256.U256> = []
+    for _ in 0..count { topics.push(pop(mut m)?) }
+    let r = touch(mut m, offset, size)?
+    charge(mut m, 375 + 375 * count + 8 * r.len)?
+    let data: Vec<u8> = []
+    for i in 0..r.len { data.push(m.memory[r.at + i]) }
+    m.logs.push(Log { topics: topics, data: data })
+}
+
+priv fn halt_with_data(mut m: Machine, status: Status) fails { Halt } {
+    let offset = pop(mut m)?
+    let size = pop(mut m)?
+    let r = touch(mut m, offset, size)?
+    for i in 0..r.len { m.output.push(m.memory[r.at + i]) }
+    m.status = status
+}
+
+priv fn unary_gas(mut m: Machine, cost: u64) -> evm.u256.U256 fails { Halt } {
+    charge(mut m, cost)?
+    pop(mut m)?
+}
+
+priv fn exec(mut m: Machine, op: u8) fails { Halt } {
+    if op >= 0x60 && op <= 0x7f {
+        charge(mut m, 3)?
+        let n = op.to_u64() - 0x5f
+        // Immediates cut off by the end of code are zero filled on the right.
+        let buf: [u8; 32] = [0; 32]
+        for i in 0..n {
+            if m.pc + i < m.code.len() { buf[32 - n + i] = m.code[m.pc + i] }
+        }
+        m.pc += n
+        push(mut m, evm.u256.U256.from_be(buf))?
+        return
+    }
+    if op >= 0x80 && op <= 0x8f {
+        charge(mut m, 3)?
+        let n = op.to_u64() - 0x7f
+        if m.stack.len() < n { fail Halt { status: .StackUnderflow } }
+        let v = m.stack[m.stack.len() - n]
+        push(mut m, v)?
+        return
+    }
+    if op >= 0x90 && op <= 0x9f {
+        charge(mut m, 3)?
+        let n = op.to_u64() - 0x8f
+        if m.stack.len() < n + 1 { fail Halt { status: .StackUnderflow } }
+        let top = m.stack.len() - 1
+        let a = m.stack[top]
+        let b = m.stack[top - n]
+        m.stack[top] = b
+        m.stack[top - n] = a
+        return
+    }
+    if op >= 0xa0 && op <= 0xa4 {
+        log(mut m, op.to_u64() - 0xa0)?
+        return
+    }
+
+    if op == 0x00 {
+        m.status = .Stop
+    } else if op >= 0x01 && op <= 0x0b {
+        arithmetic(mut m, op)?
+    } else if op >= 0x10 && op <= 0x1d {
+        compare(mut m, op)?
+    } else if op == 0x20 {
+        let offset = pop(mut m)?
+        let size = pop(mut m)?
+        let r = touch(mut m, offset, size)?
+        charge(mut m, 30 + 6 * words_of(r.len))?
+        let digest = evm.keccak.keccak256(m.memory.view_of()[r.at..r.at + r.len])
+        push(mut m, evm.u256.U256.from_be(digest))?
+    } else if op == 0x30 {
+        charge(mut m, 2)?
+        push(mut m, m.env.address)?
+    } else if op == 0x32 || op == 0x33 {
+        // One frame only, so the origin is the caller.
+        charge(mut m, 2)?
+        push(mut m, m.env.caller)?
+    } else if op == 0x34 {
+        charge(mut m, 2)?
+        push(mut m, m.env.callvalue)?
+    } else if op == 0x35 {
+        let at = unary_gas(mut m, 3)?
+        let v = load_word(m.calldata.view_of(), at.sat_u64())
+        push(mut m, v)?
+    } else if op == 0x36 {
+        charge(mut m, 2)?
+        push_u64(mut m, m.calldata.len())?
+    } else if op == 0x37 {
+        copy_in(mut m, false)?
+    } else if op == 0x38 {
+        charge(mut m, 2)?
+        push_u64(mut m, m.code.len())?
+    } else if op == 0x39 {
+        copy_in(mut m, true)?
+    } else if op == 0x3a {
+        charge(mut m, 2)?
+        push(mut m, m.env.gas_price)?
+    } else if op == 0x3d {
+        charge(mut m, 2)?
+        push_u64(mut m, 0)?
+    } else if op == 0x3e {
+        // No calls, so return data is always empty and only an empty read of offset 0 is legal.
+        let _ = pop(mut m)?
+        let src = pop(mut m)?
+        let size = pop(mut m)?
+        charge(mut m, 3)?
+        if !src.is_zero() || !size.is_zero() { fail Halt { status: .ReturnDataOutOfBounds } }
+    } else if op == 0x42 {
+        charge(mut m, 2)?
+        push(mut m, m.env.timestamp)?
+    } else if op == 0x43 {
+        charge(mut m, 2)?
+        push(mut m, m.env.number)?
+    } else if op == 0x46 {
+        charge(mut m, 2)?
+        push(mut m, m.env.chain_id)?
+    } else if op == 0x50 {
+        let _ = unary_gas(mut m, 2)?
+    } else if op == 0x51 {
+        let at = unary_gas(mut m, 3)?
+        let r = touch(mut m, at, evm.u256.U256.from_u64(32))?
+        let v = load_word(m.memory.view_of(), r.at)
+        push(mut m, v)?
+    } else if op == 0x52 {
+        let at = unary_gas(mut m, 3)?
+        let v = pop(mut m)?
+        let r = touch(mut m, at, evm.u256.U256.from_u64(32))?
+        for i in 0..32u64 { m.memory[r.at + i] = v.be_byte(i) }
+    } else if op == 0x53 {
+        let at = unary_gas(mut m, 3)?
+        let v = pop(mut m)?
+        let r = touch(mut m, at, evm.u256.U256.one())?
+        m.memory[r.at] = v.be_byte(31)
+    } else if op == 0x54 {
+        sload(mut m)?
+    } else if op == 0x55 {
+        sstore(mut m)?
+    } else if op == 0x56 {
+        let t = unary_gas(mut m, 8)?
+        jump(mut m, t)?
+    } else if op == 0x57 {
+        let t = unary_gas(mut m, 10)?
+        let cond = pop(mut m)?
+        if !cond.is_zero() { jump(mut m, t)? }
+    } else if op == 0x58 {
+        charge(mut m, 2)?
+        push_u64(mut m, m.pc - 1)?
+    } else if op == 0x59 {
+        charge(mut m, 2)?
+        push_u64(mut m, m.memory.len())?
+    } else if op == 0x5a {
+        charge(mut m, 2)?
+        push_u64(mut m, m.gas_left)?
+    } else if op == 0x5b {
+        charge(mut m, 1)?
+    } else if op == 0x5c {
+        let key = unary_gas(mut m, 100)?
+        let v = m.transient.value_of(key)
+        push(mut m, v)?
+    } else if op == 0x5d {
+        let key = unary_gas(mut m, 100)?
+        let v = pop(mut m)?
+        let i = m.transient.slot(key)
+        m.transient.slots[i].value = v
+    } else if op == 0x5e {
+        let dst = pop(mut m)?
+        let src = pop(mut m)?
+        let size = pop(mut m)?
+        // Expansion covers both windows; touching the higher one first is equivalent.
+        let to = touch(mut m, dst, size)?
+        let from = touch(mut m, src, size)?
+        charge(mut m, 3 + 3 * words_of(to.len))?
+        if from.at >= to.at {
+            for i in 0..to.len { m.memory[to.at + i] = m.memory[from.at + i] }
+        } else {
+            for k in 0..to.len {
+                let i = to.len - 1 - k
+                m.memory[to.at + i] = m.memory[from.at + i]
+            }
+        }
+    } else if op == 0x5f {
+        charge(mut m, 2)?
+        push_u64(mut m, 0)?
+    } else if op == 0xf3 {
+        halt_with_data(mut m, .Return)?
+    } else if op == 0xfd {
+        halt_with_data(mut m, .Revert)?
+    } else {
+        fail Halt { status: .InvalidOpcode }
+    }
+}
+
+priv fn arithmetic(mut m: Machine, op: u8) fails { Halt } {
+    let cost: u64 = if op == 0x01 || op == 0x03 {
+        3
+    } else if op == 0x08 || op == 0x09 {
+        8
+    } else if op == 0x0a {
+        10
+    } else {
+        5
+    }
+    charge(mut m, cost)?
+    let a = pop(mut m)?
+    let b = pop(mut m)?
+    let r = if op == 0x01 {
+        a.add(b)
+    } else if op == 0x02 {
+        a.mul(b)
+    } else if op == 0x03 {
+        a.sub(b)
+    } else if op == 0x04 {
+        a.div(b)
+    } else if op == 0x05 {
+        a.sdiv(b)
+    } else if op == 0x06 {
+        a.rem(b)
+    } else if op == 0x07 {
+        a.smod(b)
+    } else if op == 0x08 {
+        let n = pop(mut m)?
+        a.addmod(b, n)
+    } else if op == 0x09 {
+        let n = pop(mut m)?
+        a.mulmod(b, n)
+    } else if op == 0x0a {
+        charge(mut m, 50 * ((b.bit_len() + 7) / 8))?
+        a.exp(b)
+    } else {
+        b.signextend(a)
+    }
+    push(mut m, r)?
+}
+
+priv fn compare(mut m: Machine, op: u8) fails { Halt } {
+    charge(mut m, 3)?
+    let a = pop(mut m)?
+    if op == 0x15 {
+        push(mut m, evm.u256.U256.from_bool(a.is_zero()))?
+        return
+    }
+    if op == 0x19 {
+        push(mut m, a.not())?
+        return
+    }
+    let b = pop(mut m)?
+    let r = if op == 0x10 {
+        evm.u256.U256.from_bool(a.lt(b))
+    } else if op == 0x11 {
+        evm.u256.U256.from_bool(a.gt(b))
+    } else if op == 0x12 {
+        evm.u256.U256.from_bool(a.slt(b))
+    } else if op == 0x13 {
+        evm.u256.U256.from_bool(a.sgt(b))
+    } else if op == 0x14 {
+        evm.u256.U256.from_bool(a == b)
+    } else if op == 0x16 {
+        a.and(b)
+    } else if op == 0x17 {
+        a.or(b)
+    } else if op == 0x18 {
+        a.xor(b)
+    } else if op == 0x1a {
+        b.byte(a)
+    } else if op == 0x1b {
+        b.shl(a)
+    } else if op == 0x1c {
+        b.shr(a)
+    } else {
+        b.sar(a)
+    }
+    push(mut m, r)?
+}
+
+/// The opcode the next step will execute. Running off the end of code is STOP.
+pub fn Machine.next_op(m: Machine) -> u8 {
+    if m.pc < m.code.len() { m.code[m.pc] } else { 0 }
+}
+
+/// Executes one instruction. Exceptional halts consume all remaining gas.
+pub fn step(mut m: Machine) {
+    if m.status != .Running { return }
+    let op = m.next_op()
+    m.pc += 1
+    try {
+        exec(mut m, op)?
+    } catch {
+        Halt { status } => {
+            m.status = status
+            m.gas_left = 0
+        }
+    }
+    if !m.succeeded() && m.status != .Running { m.logs.clear() }
+}
+
+pub fn run(mut m: Machine) {
+    while m.status == .Running { step(mut m) }
+}

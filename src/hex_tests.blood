@@ -1,0 +1,18 @@
+namespace evm.hex
+
+priv fn refuses(s: str) -> bool {
+    try {
+        let _ = decode(s)?
+        false
+    } catch {
+        BadHex { at: _ } => true,
+    }
+}
+
+test "round trip and refusals" {
+    assert encode(decode("0x00ff0A")?.view_of()) == "0x00ff0a"
+    assert refuses("0x0")
+    assert refuses("zz")
+    assert word(evm.u256.U256.zero()) == "0x0"
+    assert word(evm.u256.U256.from_u64(0x10a)) == "0x10a"
+}
