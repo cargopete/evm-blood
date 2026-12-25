@@ -1,0 +1,109 @@
+/// Linear disassembler: one line per instruction, PUSH immediates consumed with their opcode.
+namespace evm.disasm
+
+priv fn numbered(prefix: str, n: u64) -> str {
+    let s: str = prefix.clone()
+    s.push_u64(n)
+    s
+}
+
+/// The mnemonic, or `UNKNOWN(0x..)` for bytes the interpreter rejects.
+pub fn name(op: u8) -> str {
+    if op >= 0x60 && op <= 0x7f { return numbered("PUSH", op.to_u64() - 0x5f) }
+    if op >= 0x80 && op <= 0x8f { return numbered("DUP", op.to_u64() - 0x7f) }
+    if op >= 0x90 && op <= 0x9f { return numbered("SWAP", op.to_u64() - 0x8f) }
+    if op >= 0xa0 && op <= 0xa4 { return numbered("LOG", op.to_u64() - 0xa0) }
+    let known: str = match op {
+        0x00 => "STOP",
+        0x01 => "ADD",
+        0x02 => "MUL",
+        0x03 => "SUB",
+        0x04 => "DIV",
+        0x05 => "SDIV",
+        0x06 => "MOD",
+        0x07 => "SMOD",
+        0x08 => "ADDMOD",
+        0x09 => "MULMOD",
+        0x0a => "EXP",
+        0x0b => "SIGNEXTEND",
+        0x10 => "LT",
+        0x11 => "GT",
+        0x12 => "SLT",
+        0x13 => "SGT",
+        0x14 => "EQ",
+        0x15 => "ISZERO",
+        0x16 => "AND",
+        0x17 => "OR",
+        0x18 => "XOR",
+        0x19 => "NOT",
+        0x1a => "BYTE",
+        0x1b => "SHL",
+        0x1c => "SHR",
+        0x1d => "SAR",
+        0x20 => "KECCAK256",
+        0x30 => "ADDRESS",
+        0x32 => "ORIGIN",
+        0x33 => "CALLER",
+        0x34 => "CALLVALUE",
+        0x35 => "CALLDATALOAD",
+        0x36 => "CALLDATASIZE",
+        0x37 => "CALLDATACOPY",
+        0x38 => "CODESIZE",
+        0x39 => "CODECOPY",
+        0x3a => "GASPRICE",
+        0x3d => "RETURNDATASIZE",
+        0x3e => "RETURNDATACOPY",
+        0x42 => "TIMESTAMP",
+        0x43 => "NUMBER",
+        0x46 => "CHAINID",
+        0x50 => "POP",
+        0x51 => "MLOAD",
+        0x52 => "MSTORE",
+        0x53 => "MSTORE8",
+        0x54 => "SLOAD",
+        0x55 => "SSTORE",
+        0x56 => "JUMP",
+        0x57 => "JUMPI",
+        0x58 => "PC",
+        0x59 => "MSIZE",
+        0x5a => "GAS",
+        0x5b => "JUMPDEST",
+        0x5c => "TLOAD",
+        0x5d => "TSTORE",
+        0x5e => "MCOPY",
+        0x5f => "PUSH0",
+        0xf3 => "RETURN",
+        0xfd => "REVERT",
+        0xfe => "INVALID",
+        _ => "",
+    }
+    if known.len() > 0 { return known }
+    let s = "UNKNOWN(0x"
+    evm.hex.push_byte(mut s, op)
+    s.push(")")
+    s
+}
+
+/// Lines of `pc: MNEMONIC [immediate]`. A truncated immediate shows only the bytes present.
+pub fn disassemble(code: [u8]) -> str {
+    let out = ""
+    let pc: u64 = 0
+    while pc < code.len() {
+        let op = code[pc]
+        // At least four digits, six or eight for code past 64 KiB.
+        let width: u64 = if pc > 0xff_ffff { 4 } else if pc > 0xffff { 3 } else { 2 }
+        for k in 0..width { evm.hex.push_byte(mut out, ((pc >> (8 * (width - 1 - k))) & 0xff).to_u8()) }
+        out.push(": ")
+        out.push(name(op))
+        pc += 1
+        if op >= 0x60 && op <= 0x7f {
+            let want = pc + op.to_u64() - 0x5f
+            let end = if want < code.len() { want } else { code.len() }
+            out.push(" ")
+            out.push(evm.hex.encode(code[pc..end]))
+            pc = want
+        }
+        out.push("\n")
+    }
+    out
+}

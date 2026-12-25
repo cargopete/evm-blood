@@ -1,0 +1,362 @@
+/// 256-bit EVM words as four u64 limbs, least significant first. Total functions: nothing here traps.
+namespace evm.u256
+
+@derive(Copy, Eq)
+pub struct U256 {
+    limbs: [u64; 4]
+}
+
+pub struct DivRem {
+    quot: [u64; 8]
+    rem: U256
+}
+
+pub fn U256.zero() -> U256 { U256 { limbs: [0; 4] } }
+pub fn U256.one() -> U256 { U256.from_u64(1) }
+pub fn U256.max() -> U256 { U256 { limbs: [std.u64.MAX; 4] } }
+
+pub fn U256.from_u64(v: u64) -> U256 {
+    let r = U256.zero()
+    r.limbs[0] = v
+    r
+}
+
+pub fn U256.from_bool(b: bool) -> U256 {
+    if b { U256.one() } else { U256.zero() }
+}
+
+/// Big-endian bytes, right aligned. Only the last 32 bytes count.
+pub fn U256.from_be(bytes: [u8]) -> U256 {
+    let r = U256.zero()
+    let n = bytes.len()
+    let take = if n < 32 { n } else { 32 }
+    for i in 0..take {
+        r.limbs[i / 8] |= bytes[n - 1 - i].to_u64() << (8 * (i % 8))
+    }
+    r
+}
+
+/// Byte `i` of the big-endian encoding, `i < 32`.
+pub fn U256.be_byte(a: U256, i: u64) -> u8 {
+    let k = 31 - i
+    ((a.limbs[k / 8] >> (8 * (k % 8))) & 0xff).to_u8()
+}
+
+pub fn U256.to_be(a: U256) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32u64 { out[i] = a.be_byte(i) }
+    out
+}
+
+pub fn U256.fits_u64(a: U256) -> bool {
+    a.limbs[1] == 0 && a.limbs[2] == 0 && a.limbs[3] == 0
+}
+
+/// The value clamped to u64::MAX, for offsets and shift counts.
+pub fn U256.sat_u64(a: U256) -> u64 {
+    if a.fits_u64() { a.limbs[0] } else { std.u64.MAX }
+}
+
+pub fn U256.is_zero(a: U256) -> bool { a.fits_u64() && a.limbs[0] == 0 }
+
+pub fn U256.is_neg(a: U256) -> bool { (a.limbs[3] >> 63) == 1 }
+
+pub fn U256.add(a: U256, b: U256) -> U256 {
+    let r = U256.zero()
+    let carry: u64 = 0
+    for i in 0..4u64 {
+        let (s, c) = std.u64.add_carry(a.limbs[i], b.limbs[i], carry)
+        r.limbs[i] = s
+        carry = c
+    }
+    r
+}
+
+pub fn U256.sub(a: U256, b: U256) -> U256 {
+    let r = U256.zero()
+    let borrow: u64 = 0
+    for i in 0..4u64 {
+        let (d, o) = std.u64.sub_borrow(a.limbs[i], b.limbs[i], borrow)
+        r.limbs[i] = d
+        borrow = o
+    }
+    r
+}
+
+pub fn U256.neg(a: U256) -> U256 { U256.zero().sub(a) }
+
+priv fn mul_full(a: U256, b: U256) -> [u64; 8] {
+    let r: [u64; 8] = [0; 8]
+    for i in 0..4u64 {
+        let carry: u64 = 0
+        for j in 0..4u64 {
+            let w = std.u64.mul_wide(a.limbs[i], b.limbs[j])
+            let (s1, c1) = std.u64.add_carry(r[i + j], w.lo, 0)
+            let (s2, c2) = std.u64.add_carry(s1, carry, 0)
+            r[i + j] = s2
+            // a*b + r + carry < 2^128, so the high word cannot overflow.
+            carry = w.hi + c1 + c2
+        }
+        r[i + 4] = carry
+    }
+    r
+}
+
+priv fn low_half(w: [u64; 8]) -> U256 {
+    let r = U256.zero()
+    for i in 0..4u64 { r.limbs[i] = w[i] }
+    r
+}
+
+pub fn U256.mul(a: U256, b: U256) -> U256 { low_half(mul_full(a, b)) }
+
+// Callers guarantee hi < d, so neither failure arm is reachable.
+priv fn div_two(hi: u64, lo: u64, d: u64) -> (u64, u64) {
+    try {
+        std.u64.div_rem_wide(std.u64.Wide { hi: hi, lo: lo }, d)?
+    } catch {
+        std.DivByZero {} => (0, 0),
+        std.Overflow {} => (0, 0),
+    }
+}
+
+/// Knuth algorithm D over a 512-bit numerator. `d` must be non-zero.
+priv fn div_wide(num: [u64; 8], d: U256) -> DivRem {
+    let q: [u64; 8] = [0; 8]
+    let n: u64 = 4
+    while n > 1 && d.limbs[n - 1] == 0 { n -= 1 }
+
+    if n == 1 {
+        let rem: u64 = 0
+        for k in 0..8u64 {
+            let i = 7 - k
+            let (qi, ri) = div_two(rem, num[i], d.limbs[0])
+            q[i] = qi
+            rem = ri
+        }
+        return DivRem { quot: q, rem: U256.from_u64(rem) }
+    }
+
+    let s = std.u64.leading_zeros(d.limbs[n - 1])
+    let v: [u64; 4] = [0; 4]
+    let u: [u64; 9] = [0; 9]
+    for i in 0..4u64 {
+        v[i] = d.limbs[i] << s
+        if s > 0 && i > 0 { v[i] |= d.limbs[i - 1] >> (64 - s) }
+    }
+    for i in 0..8u64 {
+        u[i] = num[i] << s
+        if s > 0 && i > 0 { u[i] |= num[i - 1] >> (64 - s) }
+    }
+    if s > 0 { u[8] = num[7] >> (64 - s) }
+
+    let top_v = v[n - 1]
+    for k in 0..(9 - n) {
+        let j = 8 - n - k
+        let qhat: u64 = std.u64.MAX
+        let rhat: u64 = 0
+        let big: u64 = 0
+        if u[j + n] >= top_v {
+            let (sum, c) = std.u64.add_carry(u[j + n - 1], top_v, 0)
+            rhat = sum
+            big = c
+        } else {
+            let (qq, rr) = div_two(u[j + n], u[j + n - 1], top_v)
+            qhat = qq
+            rhat = rr
+        }
+        while big == 0 {
+            let p = std.u64.mul_wide(qhat, v[n - 2])
+            if p.hi < rhat || (p.hi == rhat && p.lo <= u[j + n - 2]) { break }
+            qhat -= 1
+            let (sum, c) = std.u64.add_carry(rhat, top_v, 0)
+            rhat = sum
+            big = c
+        }
+        let carry: u64 = 0
+        let borrow: u64 = 0
+        for i in 0..n {
+            let p = std.u64.mul_wide(qhat, v[i])
+            let (lo, c) = std.u64.add_carry(p.lo, carry, 0)
+            carry = p.hi + c
+            let (diff, o) = std.u64.sub_borrow(u[j + i], lo, borrow)
+            u[j + i] = diff
+            borrow = o
+        }
+        let (top, under) = std.u64.sub_borrow(u[j + n], carry, borrow)
+        u[j + n] = top
+        if under != 0 {
+            // qhat was one too large: add the divisor back.
+            qhat -= 1
+            let c: u64 = 0
+            for i in 0..n {
+                let (sum, c2) = std.u64.add_carry(u[j + i], v[i], c)
+                u[j + i] = sum
+                c = c2
+            }
+            u[j + n] = u[j + n].wrapping_add(c)
+        }
+        q[j] = qhat
+    }
+
+    let r = U256.zero()
+    for i in 0..n {
+        r.limbs[i] = u[i] >> s
+        if s > 0 && i + 1 < n { r.limbs[i] |= u[i + 1] << (64 - s) }
+    }
+    DivRem { quot: q, rem: r }
+}
+
+priv fn widen(a: U256) -> [u64; 8] {
+    let w: [u64; 8] = [0; 8]
+    for i in 0..4u64 { w[i] = a.limbs[i] }
+    w
+}
+
+pub fn U256.div(a: U256, b: U256) -> U256 {
+    if b.is_zero() { return U256.zero() }
+    low_half(div_wide(widen(a), b).quot)
+}
+
+pub fn U256.rem(a: U256, b: U256) -> U256 {
+    if b.is_zero() { return U256.zero() }
+    div_wide(widen(a), b).rem
+}
+
+priv fn abs(a: U256) -> U256 {
+    if a.is_neg() { a.neg() } else { a }
+}
+
+/// Truncates toward zero. MIN / -1 wraps to MIN, as the EVM requires.
+pub fn U256.sdiv(a: U256, b: U256) -> U256 {
+    let q = abs(a).div(abs(b))
+    if a.is_neg() != b.is_neg() { q.neg() } else { q }
+}
+
+/// The result takes the sign of the dividend.
+pub fn U256.smod(a: U256, b: U256) -> U256 {
+    let r = abs(a).rem(abs(b))
+    if a.is_neg() { r.neg() } else { r }
+}
+
+pub fn U256.addmod(a: U256, b: U256, m: U256) -> U256 {
+    if m.is_zero() { return U256.zero() }
+    let w: [u64; 8] = [0; 8]
+    let carry: u64 = 0
+    for i in 0..4u64 {
+        let (s, c) = std.u64.add_carry(a.limbs[i], b.limbs[i], carry)
+        w[i] = s
+        carry = c
+    }
+    w[4] = carry
+    div_wide(w, m).rem
+}
+
+pub fn U256.mulmod(a: U256, b: U256, m: U256) -> U256 {
+    if m.is_zero() { return U256.zero() }
+    div_wide(mul_full(a, b), m).rem
+}
+
+pub fn U256.bit_len(a: U256) -> u64 {
+    for k in 0..4u64 {
+        let i = 3 - k
+        if a.limbs[i] != 0 { return 64 * i + 64 - std.u64.leading_zeros(a.limbs[i]) }
+    }
+    0
+}
+
+pub fn U256.exp(base: U256, e: U256) -> U256 {
+    let r = U256.one()
+    let b = base
+    for i in 0..e.bit_len() {
+        if ((e.limbs[i / 64] >> (i % 64)) & 1) == 1 { r = r.mul(b) }
+        b = b.mul(b)
+    }
+    r
+}
+
+/// Extends the sign of the byte at index `k`, counted from the least significant end.
+pub fn U256.signextend(x: U256, k: U256) -> U256 {
+    let i = k.sat_u64()
+    if i >= 31 { return x }
+    let bit = 8 * i + 7
+    let negative = ((x.limbs[bit / 64] >> (bit % 64)) & 1) == 1
+    let mask = U256.one().shl(U256.from_u64(bit + 1)).sub(U256.one())
+    if negative { x.or(mask.not()) } else { x.and(mask) }
+}
+
+pub fn U256.lt(a: U256, b: U256) -> bool {
+    for k in 0..4u64 {
+        let i = 3 - k
+        if a.limbs[i] != b.limbs[i] { return a.limbs[i] < b.limbs[i] }
+    }
+    false
+}
+
+pub fn U256.gt(a: U256, b: U256) -> bool { b.lt(a) }
+
+pub fn U256.slt(a: U256, b: U256) -> bool {
+    if a.is_neg() != b.is_neg() { a.is_neg() } else { a.lt(b) }
+}
+
+pub fn U256.sgt(a: U256, b: U256) -> bool { b.slt(a) }
+
+pub fn U256.and(a: U256, b: U256) -> U256 {
+    let r = a
+    for i in 0..4u64 { r.limbs[i] &= b.limbs[i] }
+    r
+}
+
+pub fn U256.or(a: U256, b: U256) -> U256 {
+    let r = a
+    for i in 0..4u64 { r.limbs[i] |= b.limbs[i] }
+    r
+}
+
+pub fn U256.xor(a: U256, b: U256) -> U256 {
+    let r = a
+    for i in 0..4u64 { r.limbs[i] ^= b.limbs[i] }
+    r
+}
+
+pub fn U256.not(a: U256) -> U256 {
+    let r = a
+    for i in 0..4u64 { r.limbs[i] = ~a.limbs[i] }
+    r
+}
+
+/// The EVM BYTE opcode: byte `i` counted from the most significant end.
+pub fn U256.byte(x: U256, i: U256) -> U256 {
+    let n = i.sat_u64()
+    if n >= 32 { U256.zero() } else { U256.from_u64(x.be_byte(n).to_u64()) }
+}
+
+pub fn U256.shl(x: U256, shift: U256) -> U256 {
+    let n = shift.sat_u64()
+    let r = U256.zero()
+    if n >= 256 { return r }
+    let limb = n / 64
+    let bit = n % 64
+    for i in limb..4 {
+        r.limbs[i] = x.limbs[i - limb] << bit
+        if bit > 0 && i > limb { r.limbs[i] |= x.limbs[i - limb - 1] >> (64 - bit) }
+    }
+    r
+}
+
+pub fn U256.shr(x: U256, shift: U256) -> U256 {
+    let n = shift.sat_u64()
+    let r = U256.zero()
+    if n >= 256 { return r }
+    let limb = n / 64
+    let bit = n % 64
+    for i in 0..(4 - limb) {
+        r.limbs[i] = x.limbs[i + limb] >> bit
+        if bit > 0 && i + limb < 3 { r.limbs[i] |= x.limbs[i + limb + 1] << (64 - bit) }
+    }
+    r
+}
+
+pub fn U256.sar(x: U256, shift: U256) -> U256 {
+    if x.is_neg() { x.not().shr(shift).not() } else { x.shr(shift) }
+}

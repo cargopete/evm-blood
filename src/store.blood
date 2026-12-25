@@ -1,0 +1,102 @@
+/// Contract storage as a crit-bit tree over 256-bit keys.
+namespace evm.store
+
+// Lookups are bounded by 256 steps whatever keys the bytecode picks. A hash map without a random
+// key would not be, and a random key is not available to a capability-free core.
+
+@derive(Copy)
+pub struct Slot {
+    key: evm.u256.U256
+    value: evm.u256.U256
+    original: evm.u256.U256
+    warm: bool
+}
+
+@derive(Copy)
+priv struct Node {
+    bit: u64
+    left: u64
+    right: u64
+}
+
+// A link with the top bit set points at a slot, otherwise at a node.
+const LEAF: u64 = 0x8000000000000000
+
+pub struct Store {
+    slots: Vec<Slot>
+    priv nodes: Vec<Node>
+    priv root: u64
+}
+
+pub fn Store.new() -> Store { Store { slots: [], nodes: [], root: LEAF } }
+
+priv fn bit_of(k: evm.u256.U256, bit: u64) -> bool {
+    ((k.limbs[bit / 64] >> (bit % 64)) & 1) == 1
+}
+
+priv fn nearest(s: Store, k: evm.u256.U256) -> u64 {
+    let link = s.root
+    while link < LEAF {
+        let n = s.nodes[link]
+        link = if bit_of(k, n.bit) { n.right } else { n.left }
+    }
+    link - LEAF
+}
+
+/// Index of the slot for `key`, creating a cold zero slot if there is none.
+pub fn Store.slot(mut s: Store, key: evm.u256.U256) -> u64 {
+    let zero = evm.u256.U256.zero()
+    let fresh = Slot { key: key, value: zero, original: zero, warm: false }
+    if s.slots.len() == 0 {
+        s.slots.push(fresh)
+        s.root = LEAF
+        return 0
+    }
+    let near = nearest(s, key)
+    let diff = s.slots[near].key.xor(key)
+    if diff.is_zero() { return near }
+
+    let crit = diff.bit_len() - 1
+    let index = s.slots.len()
+    s.slots.push(fresh)
+
+    // Descend to where the new node belongs: node bits strictly decrease downwards.
+    let parent: u64 = 0
+    let has_parent = false
+    let link = s.root
+    while link < LEAF {
+        let n = s.nodes[link]
+        if n.bit < crit { break }
+        parent = link
+        has_parent = true
+        link = if bit_of(key, n.bit) { n.right } else { n.left }
+    }
+
+    let node = if bit_of(key, crit) {
+        Node { bit: crit, left: link, right: LEAF + index }
+    } else {
+        Node { bit: crit, left: LEAF + index, right: link }
+    }
+    let at = s.nodes.len()
+    s.nodes.push(node)
+    if !has_parent {
+        s.root = at
+    } else if bit_of(key, s.nodes[parent].bit) {
+        s.nodes[parent].right = at
+    } else {
+        s.nodes[parent].left = at
+    }
+    index
+}
+
+/// Sets a slot's value as it stood before execution began.
+pub fn Store.preload(mut s: Store, key: evm.u256.U256, value: evm.u256.U256) {
+    let i = s.slot(key)
+    s.slots[i].value = value
+    s.slots[i].original = value
+}
+
+pub fn Store.value_of(mut s: Store, key: evm.u256.U256) -> evm.u256.U256 {
+    let i = s.slot(key)
+    s.slots[i].value
+}
