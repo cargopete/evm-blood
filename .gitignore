@@ -1,0 +1,4 @@
+.blood/
+/evm-blood
+/build/
+*.o
