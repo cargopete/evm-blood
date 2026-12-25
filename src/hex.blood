@@ -1,0 +1,68 @@
+/// Hex encoding and decoding, shared by the CLI, the disassembler and tests.
+namespace evm.hex
+
+@derive(Copy)
+pub struct BadHex {
+    at: u64
+}
+
+priv fn nibble(c: u8) -> u8 fails { NotFound } {
+    if c >= '0' && c <= '9' { return c - '0' }
+    if c >= 'a' && c <= 'f' { return c - 'a' + 10 }
+    if c >= 'A' && c <= 'F' { return c - 'A' + 10 }
+    fail std.NotFound {}
+}
+
+/// Accepts an optional 0x prefix. Odd lengths and non-hex bytes are refused.
+pub fn decode(s: str) -> Vec<u8> fails { BadHex } {
+    let start: u64 = if s.starts_with("0x") { 2 } else { 0 }
+    let n = s.len()
+    if (n - start) % 2 != 0 { fail BadHex { at: n } }
+    let out: Vec<u8> = []
+    for k in 0..((n - start) / 2) {
+        let i = start + 2 * k
+        let b = try {
+            nibble(s.byte(i))? * 16 + nibble(s.byte(i + 1))?
+        } catch {
+            std.NotFound {} => fail BadHex { at: i },
+        }
+        out.push(b)
+    }
+    out
+}
+
+pub fn push_byte(mut s: str, b: u8) {
+    let digits = "0123456789abcdef"
+    let hi = (b >> 4).to_u64()
+    let lo = (b & 15).to_u64()
+    s.push(digits[hi..hi + 1])
+    s.push(digits[lo..lo + 1])
+}
+
+/// `0x`-prefixed, every byte printed.
+pub fn encode(bytes: [u8]) -> str {
+    let s = "0x"
+    for b in bytes { push_byte(mut s, b) }
+    s
+}
+
+/// `0x`-prefixed quantity without leading zero bytes; zero is `0x0`.
+pub fn word(x: evm.u256.U256) -> str {
+    let bytes = x.to_be()
+    let s = "0x"
+    let seen = false
+    for i in 0..32u64 {
+        let b = bytes[i]
+        if !seen && b == 0 { continue }
+        if !seen && b < 16 {
+            let digits = "0123456789abcdef"
+            let d = b.to_u64()
+            s.push(digits[d..d + 1])
+        } else {
+            push_byte(mut s, b)
+        }
+        seen = true
+    }
+    if !seen { s.push("0") }
+    s
+}

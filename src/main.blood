@@ -1,0 +1,222 @@
+/// The command line edge: the only file that holds capabilities.
+namespace evm
+
+const DEFAULT_GAS: u64 = 30_000_000
+
+const USAGE: str = "usage:
+  evm-blood run --code <hex> [--calldata <hex>] [--gas <n>] [--storage <key=value>]... [--json] [--trace]
+  evm-blood disasm --code <hex>
+  evm-blood keccak <hex|utf8>
+"
+
+struct Usage {
+    what: str
+}
+
+@derive(Copy)
+struct Preload {
+    key: evm.u256.U256
+    value: evm.u256.U256
+}
+
+struct Options {
+    code: Vec<u8>
+    calldata: Vec<u8>
+    storage: Vec<Preload>
+    gas: u64
+    json: bool
+    trace: bool
+    has_code: bool
+}
+
+priv fn hex_arg(flag: str, value: str) -> Vec<u8> fails { Usage } {
+    try {
+        evm.hex.decode(value)?
+    } catch {
+        evm.hex.BadHex { at: _ } => fail Usage { what: "$flag: not valid hex" },
+    }
+}
+
+// Each side is a hex quantity of at most 32 bytes, such as 0x0=0x29.
+priv fn quantity(text: str) -> evm.u256.U256 fails { Usage } {
+    let digits: str = if text.starts_with("0x") { text[2..].clone() } else { text.clone() }
+    let even: str = if digits.len() % 2 == 1 { "0$digits" } else { digits }
+    let bytes = hex_arg("--storage", even)?
+    if digits.len() == 0 || bytes.len() > 32 { fail Usage { what: "--storage: each side is 1 to 64 hex digits" } }
+    evm.u256.U256.from_be(bytes.view_of())
+}
+
+priv fn preload_arg(value: str) -> Preload fails { Usage } {
+    let parts = value.split("=")
+    if parts.len() != 2 { fail Usage { what: "--storage takes key=value" } }
+    Preload { key: quantity(parts[0].clone())?, value: quantity(parts[1].clone())? }
+}
+
+priv fn parse(args: Vec<str>) -> Options fails { Usage } {
+    let o = Options { code: [], calldata: [], storage: [], gas: DEFAULT_GAS, json: false, trace: false, has_code: false }
+    let i: u64 = 1
+    while i < args.len() {
+        let flag = args[i].clone()
+        i += 1
+        if flag == "--json" {
+            o.json = true
+            continue
+        }
+        if flag == "--trace" {
+            o.trace = true
+            continue
+        }
+        if flag != "--code" && flag != "--calldata" && flag != "--storage" && flag != "--gas" { fail Usage { what: "unknown argument $flag" } }
+        if i >= args.len() { fail Usage { what: "missing value for $flag" } }
+        let value = args[i].clone()
+        i += 1
+        if flag == "--code" {
+            o.code = hex_arg(flag, value)?
+            o.has_code = true
+        } else if flag == "--calldata" {
+            o.calldata = hex_arg(flag, value)?
+        } else if flag == "--storage" {
+            o.storage.push(preload_arg(value)?)
+        } else {
+            o.gas = try {
+                std.num.parse_u64(value)?
+            } catch {
+                std.Malformed { .. } => fail Usage { what: "--gas: not a number" },
+                std.Overflow { .. } => fail Usage { what: "--gas: too large" },
+            }
+        }
+    }
+    if !o.has_code { fail Usage { what: "--code is required" } }
+    o
+}
+
+priv fn status_name(s: evm.vm.Status) -> str {
+    match s {
+        .Running => "running",
+        .Stop => "stop",
+        .Return => "return",
+        .Revert => "revert",
+        .OutOfGas => "out-of-gas",
+        .StackUnderflow => "stack-underflow",
+        .StackOverflow => "stack-overflow",
+        .BadJump => "invalid-jump",
+        .InvalidOpcode => "invalid-opcode",
+        .ReturnDataOutOfBounds => "return-data-out-of-bounds",
+    }
+}
+
+priv fn trace_line(m: evm.vm.Machine) -> str {
+    let pc = m.pc
+    let op = evm.disasm.name(m.next_op())
+    let gas = m.gas_left
+    let depth = m.stack.len()
+    let s = "pc=$pc op=$op gas=$gas depth=$depth"
+    if depth > 0 {
+        s.push(" top=")
+        s.push(evm.hex.word(m.stack[depth - 1]))
+    }
+    s
+}
+
+priv fn render_json(m: evm.vm.Machine) -> str {
+    let status = status_name(m.status)
+    let ok = m.succeeded()
+    let used = m.gas_used()
+    let refund = m.gas_refund()
+    let output = evm.hex.encode(m.output.view_of())
+    let s = "{\"status\":\"$status\",\"success\":$ok,\"gasUsed\":$used,\"gasRefund\":$refund,\"output\":\"$output\",\"logs\":["
+    let first = true
+    for log in m.logs {
+        if !first { s.push(",") }
+        first = false
+        s.push("{\"topics\":[")
+        for i in 0..log.topics.len() {
+            if i > 0 { s.push(",") }
+            let t = evm.hex.encode(log.topics[i].to_be())
+            s.push("\"$t\"")
+        }
+        let data = evm.hex.encode(log.data.view_of())
+        s.push("],\"data\":\"$data\"}")
+    }
+    s.push("],\"storage\":{")
+    let slots = m.final_storage()
+    for i in 0..slots.len() {
+        if i > 0 { s.push(",") }
+        let k = evm.hex.word(slots[i].key)
+        let v = evm.hex.word(slots[i].value)
+        s.push("\"$k\":\"$v\"")
+    }
+    s.push("}}\n")
+    s
+}
+
+priv fn render_text(m: evm.vm.Machine) -> str {
+    let status = status_name(m.status)
+    let used = m.gas_used()
+    let refund = m.gas_refund()
+    let output = evm.hex.encode(m.output.view_of())
+    let s = "status:   $status\ngas used: $used\nrefund:   $refund\noutput:   $output\n"
+    for log in m.logs {
+        s.push("log:")
+        for t in log.topics {
+            s.push(" ")
+            s.push(evm.hex.encode(t.to_be()))
+        }
+        let data = evm.hex.encode(log.data.view_of())
+        s.push(" data=$data\n")
+    }
+    for slot in m.final_storage() {
+        let k = evm.hex.word(slot.key)
+        let v = evm.hex.word(slot.value)
+        s.push("storage:  $k = $v\n")
+    }
+    s
+}
+
+priv fn run_command(o: Options) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let m = evm.vm.Machine.new(o.code.clone(), o.calldata.clone(), evm.vm.Env.blank(), o.gas)
+    for p in o.storage { m.storage.preload(p.key, p.value) }
+    if o.trace {
+        while m.status == .Running {
+            std.sys.Stdio.eprintln(trace_line(m))
+            evm.vm.step(mut m)
+        }
+    } else {
+        evm.vm.run(mut m)
+    }
+    let report = if o.json { render_json(m) } else { render_text(m) }
+    std.sys.Stdio.write_out(report)?
+    if m.succeeded() { 0 } else { 1 }
+}
+
+priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, Usage } {
+    if args.len() == 0 { fail Usage { what: "no command" } }
+    let command = args[0].clone()
+    if command == "run" { return run_command(parse(args)?)? }
+    if command == "disasm" {
+        let o = parse(args)?
+        std.sys.Stdio.write_out(evm.disasm.disassemble(o.code.view_of()))?
+        return 0
+    }
+    if command == "keccak" {
+        if args.len() != 2 { fail Usage { what: "keccak takes one argument" } }
+        let input = args[1].clone()
+        let bytes = if input.starts_with("0x") { hex_arg("keccak", input)? } else { std.bytes.of_str(input) }
+        let digest = evm.hex.encode(evm.keccak.keccak256(bytes.view_of()))
+        std.sys.Stdio.write_out("$digest\n")?
+        return 0
+    }
+    fail Usage { what: "unknown command $command" }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    try {
+        dispatch(std.os.args())?
+    } catch {
+        Usage { what } => {
+            std.sys.Stdio.eprintln("error: $what\n$USAGE")
+            2
+        }
+        std.sys.IoError { .. } => 1,
+    }
+}
